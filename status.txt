@@ -1,0 +1,7 @@
+Starting crawl for http://toastytech.com
+<h2>Crawling started for http://toastytech.com</h2>
+Crawling https://toastytech.com/...
+HTML content length for https://toastytech.com/: 230
+Found link: http://toastytech.com/ => https://toastytech.com/
+Processed https://toastytech.com/ with title: 301 Moved Permanently
+<h2>Crawling completed.</h2>

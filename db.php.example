@@ -1,0 +1,44 @@
+<?php
+// Enable error reporting for development
+error_reporting(E_ALL);
+ini_set('display_errors', 1);
+
+// Database connection settings
+$host = 'localhost';
+$dbname = 'databasename';
+$username = 'databaseuser';
+$password = 'databasepassword';
+
+try {
+    // Connect to the database
+    $pdo = new PDO("mysql:host=$host;dbname=$dbname", $username, $password);
+    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+
+    // SQL to create pages table if it doesn't exist
+    $createPagesTable = "
+    CREATE TABLE IF NOT EXISTS pages (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        url VARCHAR(255) NOT NULL UNIQUE,
+        title VARCHAR(255) NOT NULL,
+        meta_description TEXT,
+        content TEXT,
+        last_crawled TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    )";
+    // SQL to create links table if it doesn't exist
+    $createLinksTable = "
+    CREATE TABLE IF NOT EXISTS links (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        from_page_id INT NOT NULL,
+        to_page_id INT NOT NULL,
+        FOREIGN KEY (from_page_id) REFERENCES pages(id) ON DELETE CASCADE,
+        FOREIGN KEY (to_page_id) REFERENCES pages(id) ON DELETE CASCADE
+    )";
+
+    // Execute the SQL queries to create the tables
+    $pdo->exec($createPagesTable);
+    $pdo->exec($createLinksTable);
+
+} catch (PDOException $e) {
+    echo "Connection failed: " . $e->getMessage();
+}
+?>

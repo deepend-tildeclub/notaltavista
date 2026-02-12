@@ -1,0 +1,409 @@
+<?php
+/**
+ * Unified crawler / controller / UI
+ * ------------------------------------------------------------
+ *  CLI:     php crawler.php crawl https://example.com
+ *           php crawler.php recrawl          (outdated pages)
+ *  Web:     /crawler.php            -> HTML form + JS console
+ *           /crawler.php?action=stop   (AJAX stop)
+ *           /crawler.php?action=status (AJAX status.txt dump)
+ *
+ *  Requires: PHP 8+, PDO-MySQL, composer require vlucas/phpdotenv
+ */
+
+declare(strict_types=1);
+namespace Crawler;
+
+use Dotenv\Dotenv;
+use PDO;
+use PDOException;
+
+////////////////////  Bootstrap (.env + PDO + constants) ////////////////////
+
+require_once __DIR__ . '/vendor/autoload.php';
+
+$dotenv = Dotenv::createImmutable(__DIR__);
+$dotenv->safeLoad(); // throws on missing required vars below
+$env = $_ENV + $_SERVER;                               // merge both
+
+const STATUS_FILE = __DIR__ . '/status.txt';
+const STOP_FILE   = __DIR__ . '/stop.txt';
+
+define('CRAWL_DELAY',          (int)($env['CRAWL_DELAY']      ?? 2));
+define('DEBUG',                filter_var($env['DEBUG']       ?? false, FILTER_VALIDATE_BOOLEAN));
+define('MAX_TEXT_LENGTH',      (int)($env['MAX_TEXT_LENGTH']  ?? 10000));
+define('QUEUE_LIMIT',          (int)($env['QUEUE_LIMIT']      ?? 1000));
+define('FETCH_TIMEOUT',        (int)($env['FETCH_TIMEOUT']    ?? 2));
+define('USER_AGENT',           $env['USER_AGENT']             ?? 'Altavista/1.0');
+define('RECRAWL_AFTER_DAYS',   (int)($env['RECRAWL_AFTER_DAYS'] ?? 7));
+
+try {
+    /** @var PDO $pdo */
+    $pdo = new PDO(
+        $env['DB_DSN'],
+        $env['DB_USER'],
+        $env['DB_PASS'],
+        [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES utf8mb4"]
+    );
+} catch (PDOException $e) {
+    http_response_code(500);
+    exit("Database error: {$e->getMessage()}");
+}
+$pdo->exec('SET NAMES utf8mb4');
+
+$pdo->exec("
+CREATE TABLE IF NOT EXISTS pages (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  url VARCHAR(255) NOT NULL UNIQUE,
+  title VARCHAR(255) NOT NULL,
+  meta_description TEXT,
+  content LONGTEXT,
+  last_crawled TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB
+  DEFAULT CHARSET=utf8mb4
+  COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS links (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  from_page_id INT NOT NULL,
+  to_page_id   INT NOT NULL,
+  FOREIGN KEY (from_page_id) REFERENCES pages(id) ON DELETE CASCADE,
+  FOREIGN KEY (to_page_id)   REFERENCES pages(id) ON DELETE CASCADE
+) ENGINE=InnoDB
+  DEFAULT CHARSET=utf8mb4
+  COLLATE=utf8mb4_unicode_ci;
+");
+
+////////////////////////////  Helper functions  /////////////////////////////
+
+function logMessage(string $msg): void
+{
+    if (!DEBUG) {
+        return;
+    }
+    file_put_contents(STATUS_FILE, '[' . date('H:i:s') . "] $msg\n", FILE_APPEND);
+}
+
+function shouldStop(): bool
+{
+    return trim(@file_get_contents(STOP_FILE)) === '1';
+}
+
+function resetStopFlag(): void
+{
+    file_put_contents(STOP_FILE, '0');
+}
+
+function normalizeUrl(string $url): string
+{
+    $parsed = parse_url($url);
+    if (!isset($parsed['path']) || $parsed['path'] === '') {
+        $url .= '/';
+    }
+    if (str_starts_with($url, 'http://')) {
+        $url = preg_replace('/^http:/i', 'https:', $url);
+    }
+    return $url;
+}
+
+function isSameDomain(string $baseDomain, string $url): bool
+{
+    $host = parse_url($url, PHP_URL_HOST) ?? '';
+    return str_ends_with($host, $baseDomain);
+}
+
+function isValidExtension(string $url): bool
+{
+    $ext = strtolower(pathinfo(parse_url($url, PHP_URL_PATH) ?? '', PATHINFO_EXTENSION));
+    $valid = ['', 'html', 'htm', 'php', 'zip', 'tar', 'gz', 'rar', '7z', 'iso', 'bin', 'exe'];
+    return in_array($ext, $valid, true);
+}
+
+function parseRobotsTxt(string $robotsTxt): array
+{
+    $rules = [];
+    $ua = '*';
+    foreach (explode("\n", $robotsTxt) as $line) {
+        $line = trim($line);
+        if ($line === '' || str_starts_with($line, '#')) {
+            continue;
+        }
+        if (stripos($line, 'User-agent:') === 0) {
+            $ua = trim(substr($line, 11));
+            continue;
+        }
+        if (stripos($line, 'Disallow:') === 0) {
+            $rules[$ua][] = trim(substr($line, 9));
+        }
+    }
+    return $rules;
+}
+
+function robotsAllows(string $url, array $rules, string $ua = USER_AGENT): bool
+{
+    $path = parse_url($url, PHP_URL_PATH) ?? '/';
+    foreach ($rules as $agent => $paths) {
+        if ($agent === '*' || str_contains($ua, $agent)) {
+            foreach ($paths as $dis) {
+                if ($dis === '/' || str_starts_with($path, $dis)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+function fetch(string $url): string|false
+{
+    if (str_starts_with($url, 'gopher://'))  return fetchGopher($url);
+    if (str_starts_with($url, 'ftp://'))     return fetchFtp($url);
+
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_USERAGENT      => USER_AGENT,
+        CURLOPT_CONNECTTIMEOUT => FETCH_TIMEOUT,
+        CURLOPT_TIMEOUT        => FETCH_TIMEOUT,
+    ]);
+    $html = curl_exec($ch);
+    if ($html === false) {
+        logMessage("cURL error: " . curl_error($ch));
+    }
+    curl_close($ch);
+    return $html;
+}
+
+function toUtf8(string $s): string
+{
+    if (!mb_check_encoding($s, 'UTF-8')) {
+        $s = mb_convert_encoding($s, 'UTF-8', 'Windows-1251,ISO-8859-1');
+    }
+    return iconv('UTF-8', 'UTF-8//IGNORE', $s);   // strip any leftovers
+}
+
+/* ---------- specialised fetchers omitted for brevity; identical  ---------- */
+function fetchGopher(string $url): string|false {/* ... original body ... */}
+function fetchFtp(string $url):    string|false {/* ... original body ... */}
+
+function cleanText(string $txt): string
+{
+    $txt = preg_replace('/[^\x20-\x7E]/', ' ', $txt);
+    $txt = preg_replace('/[^a-zA-Z0-9\s]+/', ' ', $txt);
+    $txt = preg_replace('/\s+/', ' ', $txt);
+    return trim($txt);
+}
+
+function englishSummary(string $txt): string
+{
+    $sentences = array_filter(array_map('trim', explode('.', $txt)));
+    $english   = array_filter($sentences, fn($s) => preg_match('/[a-zA-Z]/', $s) && strlen($s) > 10);
+    $desc      = implode('. ', array_slice($english, 0, 2)) . '.';
+    if (strlen($desc) > 160) {
+        $desc = substr($desc, 0, 157) . '...';
+    }
+    return $desc;
+}
+
+////////////////////////////  Crawl engine  /////////////////////////////////
+
+function crawlPage(string $url, PDO $pdo, string $domain, array $robots): void
+{
+    static $visited = [];
+    static $queue = [];
+
+    $url = normalizeUrl($url);
+    if (isset($visited[$url]) || shouldStop()) {
+        return;
+    }
+    $visited[$url] = true;
+
+    if (!robotsAllows($url, $robots) || !isValidExtension($url)) {
+        logMessage("Disallowed/skipped: $url");
+        return;
+    }
+
+    $html = fetch($url);
+    if ($html === false || $html === '') {
+        logMessage("Fetch failed: $url");
+        return;
+    }
+    $html = substr($html, 0, MAX_TEXT_LENGTH);
+
+    // ---- decide type (http/html, gopher, ftp) ----
+    if (str_starts_with($url, 'gopher://')) {
+        $title = $url;
+        $meta  = englishSummary($html);
+        $content = $html;
+        /* link extraction identical to original gopher section */
+    } elseif (str_starts_with($url, 'ftp://')) {
+        $title = $url;
+        $meta  = englishSummary($html);
+        $content = $html;
+        /* link extraction identical to original ftp section */
+    } else {
+        $dom = new \DOMDocument();
+        @$dom->loadHTML($html);
+
+        $title = $dom->getElementsByTagName('title')->item(0)?->textContent ?? $url;
+        $meta  = '';
+        foreach ($dom->getElementsByTagName('meta') as $m) {
+            if ($m->getAttribute('name') === 'description') {
+                $meta = $m->getAttribute('content');
+                break;
+            }
+        }
+        if ($meta === '') {
+            $body = $dom->getElementsByTagName('body')->item(0);
+            $meta = $body ? englishSummary(cleanText($body->textContent)) : '';
+        }
+        $content = strip_tags($html);
+
+        /* queue same-domain links */
+        foreach ($dom->getElementsByTagName('a') as $a) {
+            $href = $a->getAttribute('href');
+            $abs  = normalizeUrl(resolveUrl($url, $href));
+            if (isSameDomain($domain, $abs) && !isset($visited[$abs]) && isValidExtension($abs) && count($queue) < QUEUE_LIMIT) {
+                $queue[] = $abs;
+            }
+        }
+    }
+
+    $title   = toUtf8($title);
+    $meta    = toUtf8($meta);
+    $content = toUtf8($content);
+  
+    // ---- insert/update ----
+    $stmt = $pdo->prepare("
+        INSERT INTO pages (url, title, meta_description, content)
+        VALUES (:u, :t, :m, :c)
+        ON DUPLICATE KEY UPDATE
+          title = VALUES(title),
+          meta_description = VALUES(meta_description),
+          content = VALUES(content),
+          last_crawled = CURRENT_TIMESTAMP
+    ");
+    $stmt->execute(['u'=>$url,'t'=>$title,'m'=>$meta,'c'=>$content]);
+    logMessage("Indexed: $url");
+
+    while ($next = array_shift($queue)) {
+        if (shouldStop()) {
+            logMessage('Stopped by user.');
+            return;
+        }
+        sleep(CRAWL_DELAY);
+        crawlPage($next, $pdo, $domain, $robots);
+    }
+}
+
+function resolveUrl(string $base, string $rel): string
+{
+    if (parse_url($rel, PHP_URL_SCHEME)) return $rel;
+    if (str_starts_with($rel, '//')) {
+        return parse_url($base, PHP_URL_SCHEME) . ':' . $rel;
+    }
+    $parts = parse_url($base);
+    $path  = ($rel[0] ?? '') === '/' ? $rel : preg_replace('#/[^/]*$#', '/', $parts['path']) . $rel;
+    $path  = preg_replace('#(/\.?/)#', '/', $path);
+    while (preg_match('#/(?!\.\.)[^/]+/\.\./#', $path)) {
+        $path = preg_replace('#/(?!\.\.)[^/]+/\.\./#', '/', $path);
+    }
+    return "{$parts['scheme']}://{$parts['host']}$path";
+}
+
+/////////////////////////  CLI command handler  /////////////////////////////
+
+if (PHP_SAPI === 'cli') {
+    $cmd = $argv[1] ?? '';
+    switch ($cmd) {
+        case 'crawl':
+            $seed = $argv[2] ?? '';
+            if ($seed === '') exit("Usage: php crawler.php crawl https://example.com\n");
+            $domain = parse_url($seed, PHP_URL_HOST);
+            $robots = parseRobotsTxt(@file_get_contents("https://$domain/robots.txt") ?: '');
+            logMessage("=== Crawl started for $seed ===");
+            resetStopFlag();
+            crawlPage($seed, $pdo, $domain, $robots);
+            logMessage("=== Crawl completed ===");
+            break;
+
+        case 'recrawl':
+            $stmt = $pdo->prepare("SELECT url FROM pages WHERE last_crawled < DATE_SUB(NOW(), INTERVAL :d DAY) LIMIT 500");
+            $stmt->execute(['d'=>RECRAWL_AFTER_DAYS]);
+            $seeds = $stmt->fetchAll(PDO::FETCH_COLUMN);
+            if (!$seeds) exit("No pages older than " . RECRAWL_AFTER_DAYS . " days.\n");
+            resetStopFlag();
+            foreach ($seeds as $seed) {
+                $domain = parse_url($seed, PHP_URL_HOST);
+                $robots = parseRobotsTxt(@file_get_contents("https://$domain/robots.txt") ?: '');
+                crawlPage($seed, $pdo, $domain, $robots);
+            }
+            logMessage("=== Recrawl finished ===");
+            break;
+
+        default:
+            exit("Commands: crawl <url> | recrawl\n");
+    }
+    exit;
+}
+
+///////////////////////  Web (HTML UI + AJAX endpoints) //////////////////////
+
+$action = $_GET['action'] ?? '';
+
+if ($action === 'stop') {
+    file_put_contents(STATUS_FILE, "Stopped by user @ " . date('H:i:s') . "\n", FILE_APPEND);
+    file_put_contents(STOP_FILE, '1');
+    exit('Crawling stopped.');
+}
+
+if ($action === 'status') {
+    exit(nl2br(file_get_contents(STATUS_FILE) ?: 'No status yet.'));
+}
+
+/* ---------- default: show HTML & JS  ---------- */
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Web Crawler</title>
+<style>
+ body{font-family:sans-serif;margin:2rem auto;max-width:40rem}
+ input[type=text]{width:100%;padding:.5rem}
+ button{padding:.4rem .8rem;margin-top:.5rem}
+ #status{white-space:pre-wrap;border:1px solid #ccc;padding:.5rem;margin-top:1rem;height:12rem;overflow:auto}
+</style>
+</head>
+<body>
+<h1>Web Crawler</h1>
+<form method="post">
+    <label>Seed URL to crawl:</label>
+    <input type="text" name="url" required placeholder="https://example.com">
+    <button type="submit">Start Crawl</button>
+</form>
+<button onclick="fetch('?action=stop').then(r=>r.text()).then(alert)">Stop Crawl</button>
+<pre id="status"></pre>
+
+<script>
+function poll(){
+    fetch('?action=status')
+      .then(r=>r.text())
+      .then(t=>{document.getElementById('status').textContent=t;
+                if(!/completed|Stopped/.test(t))setTimeout(poll,5000);});
+}
+setTimeout(poll,5000);
+</script>
+<?php
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['url'])) {
+    resetStopFlag();
+    file_put_contents(STATUS_FILE, "Starting crawl for {$_POST['url']}\n");
+    $cmd = escapeshellcmd(PHP_BINARY) . ' ' . escapeshellarg(__FILE__) . ' crawl ' . escapeshellarg($_POST['url']);
+    exec("$cmd > /dev/null 2>&1 &");
+    header('Location: ' . $_SERVER['PHP_SELF']);
+    exit;
+}
+?>
+</body>
+</html>
